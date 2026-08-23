@@ -42,16 +42,23 @@ type RouteResult struct {
 	RuleID      uuid.UUID
 }
 
+type TraderRouteResult struct {
+	TraderCasinoID uuid.UUID
+	RequisiteID    uuid.UUID
+	BankName       string
+	HolderName     string
+	AccountNumber  string
+}
+
 func (e *Engine) Route(ctx context.Context, req RouteRequest) (*RouteResult, error) {
-	// Step 1: Try Payer Affinity - find requisite used successfully by this customer before
+	// Step 1: Payer affinity only for external provider requisites
 	if req.MerchantCustomerID != nil && *req.MerchantCustomerID != "" {
 		requisite, err := e.getAffinityRequisite(ctx, *req.MerchantCustomerID, req.CasinoID, req.Amount, req.Currency, req.Country, req.IsSandbox)
-		if err == nil && requisite != nil {
-			// Found preferred requisite, use its provider
+		if err == nil && requisite != nil && requisite.ProviderID != uuid.Nil {
 			return &RouteResult{
 				ProviderID:  requisite.ProviderID,
 				RequisiteID: requisite.ID,
-				RuleID:      uuid.Nil, // Affinity-based, no rule
+				RuleID:      uuid.Nil,
 			}, nil
 		}
 	}
@@ -201,6 +208,82 @@ func weightedSelect(rules []ruleCandidate) ruleCandidate {
 	return rules[0]
 }
 
+// RouteToTrader подбирает активный реквизит внутреннего трейдера.
+func (e *Engine) RouteToTrader(ctx context.Context, req RouteRequest) (*TraderRouteResult, error) {
+	if req.MerchantCustomerID != nil && *req.MerchantCustomerID != "" {
+		if r, err := e.getTraderAffinityRequisite(ctx, req); err == nil && r != nil {
+			return r, nil
+		}
+	}
+	return e.pickTraderRequisite(ctx, req)
+}
+
+func (e *Engine) pickTraderRequisite(ctx context.Context, req RouteRequest) (*TraderRouteResult, error) {
+	var r TraderRouteResult
+	err := e.db.Pool.QueryRow(ctx, `
+		SELECT r.id, r.casino_id, r.bank_name, r.holder_name, r.account_number
+		FROM requisites r
+		JOIN casinos c ON c.id = r.casino_id
+		WHERE r.status = 'ACTIVE'
+		  AND COALESCE(r.is_online, true) = true
+		  AND r.casino_id IS NOT NULL
+		  AND r.casino_id <> $5
+		  AND c.status = 'ACTIVE'
+		  AND c.merchant_type = 'trader'
+		  AND c.is_active_trader = true
+		  AND r.is_sandbox = $3
+		  AND UPPER(r.currency) = UPPER($1)
+		  AND (r.daily_limit - r.used_limit) >= $4
+		  AND (r.min_amount = 0 OR r.min_amount <= $4)
+		  AND (r.max_amount = 0 OR r.max_amount >= $4)
+		ORDER BY CASE WHEN r.country = $2 THEN 0 ELSE 1 END,
+		         (r.daily_limit - r.used_limit) DESC
+		LIMIT 1
+	`, req.Currency, req.Country, req.IsSandbox, req.Amount, req.CasinoID).Scan(
+		&r.RequisiteID, &r.TraderCasinoID, &r.BankName, &r.HolderName, &r.AccountNumber,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNoRequisiteAvailable
+		}
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (e *Engine) getTraderAffinityRequisite(ctx context.Context, req RouteRequest) (*TraderRouteResult, error) {
+	var r TraderRouteResult
+	err := e.db.Pool.QueryRow(ctx, `
+		SELECT r.id, r.casino_id, r.bank_name, r.holder_name, r.account_number
+		FROM requisites r
+		JOIN casinos c ON c.id = r.casino_id
+		JOIN customer_requisite_history crh
+		  ON crh.requisite_id = r.id
+		 AND crh.merchant_customer_id = $1
+		 AND crh.casino_id = $2
+		WHERE r.status = 'ACTIVE'
+		  AND COALESCE(r.is_online, true) = true
+		  AND r.casino_id IS NOT NULL
+		  AND r.casino_id <> $2
+		  AND c.status = 'ACTIVE'
+		  AND c.merchant_type = 'trader'
+		  AND c.is_active_trader = true
+		  AND r.is_sandbox = $3
+		  AND UPPER(r.currency) = UPPER($5)
+		  AND (r.daily_limit - r.used_limit) >= $4
+		  AND (r.min_amount = 0 OR r.min_amount <= $4)
+		  AND (r.max_amount = 0 OR r.max_amount >= $4)
+		ORDER BY crh.last_success_at DESC
+		LIMIT 1
+	`, *req.MerchantCustomerID, req.CasinoID, req.IsSandbox, req.Amount, req.Currency).Scan(
+		&r.RequisiteID, &r.TraderCasinoID, &r.BankName, &r.HolderName, &r.AccountNumber,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
 func (e *Engine) ReserveRequisiteLimit(ctx context.Context, requisiteID uuid.UUID, amount float64) error {
 	tag, err := e.db.Pool.Exec(ctx, `
 		UPDATE requisites
@@ -218,6 +301,17 @@ func (e *Engine) ReserveRequisiteLimit(ctx context.Context, requisiteID uuid.UUI
 	return nil
 }
 
+func (e *Engine) ReleaseRequisiteLimit(ctx context.Context, requisiteID uuid.UUID, amount float64) error {
+	_, err := e.db.Pool.Exec(ctx, `
+		UPDATE requisites
+		SET used_limit = GREATEST(used_limit - $2, 0),
+		    status = CASE WHEN status = 'EXHAUSTED' AND (used_limit - $2) < daily_limit THEN 'ACTIVE' ELSE status END,
+		    updated_at = NOW()
+		WHERE id = $1
+	`, requisiteID, amount)
+	return err
+}
+
 // getAffinityRequisite implements Payer Affinity: returns requisite used successfully by customer before
 func (e *Engine) getAffinityRequisite(ctx context.Context, merchantCustomerID string, casinoID uuid.UUID, amount float64, currency, country string, isSandbox bool) (*models.Requisite, error) {
 	var r models.Requisite
@@ -231,6 +325,7 @@ func (e *Engine) getAffinityRequisite(ctx context.Context, merchantCustomerID st
 		  AND crh.merchant_customer_id = $1
 		  AND crh.casino_id = $2
 		WHERE r.status = 'ACTIVE'
+		  AND r.provider_id IS NOT NULL
 		  AND r.is_sandbox = $3
 		  AND r.currency = $4
 		  AND r.country = $5

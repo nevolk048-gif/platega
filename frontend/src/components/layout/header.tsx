@@ -3,11 +3,14 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { Search, Bell, Sun, Moon, LogOut, Command, BookOpen } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { Search, Bell, Sun, Moon, LogOut, Command, BookOpen, Wallet, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useAuthStore } from "@/stores/auth-store";
 import { useThemeStore } from "@/stores/theme-store";
+import { api } from "@/services/api";
+import { formatCurrency } from "@/lib/utils";
 import { CommandPalette } from "./command-palette";
 import { LanguageSwitcher } from "@/components/language-switcher";
 
@@ -16,6 +19,17 @@ export function Header() {
   const { user, logout } = useAuthStore();
   const { resolvedTheme, setTheme } = useThemeStore();
   const [cmdOpen, setCmdOpen] = useState(false);
+
+  const isMerchant = user?.role === "MERCHANT";
+  // Для мерчанта/трейдера показываем рабочий баланс и страховой депозит в хедере.
+  const { data: dashboard } = useQuery({
+    queryKey: ["merchant-dashboard"],
+    queryFn: () => api.getMerchantDashboard(),
+    enabled: isMerchant,
+    refetchInterval: 30000,
+  });
+  const currency = dashboard?.currency ?? "USD";
+
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -54,14 +68,47 @@ export function Header() {
         </div>
 
         <div className="flex items-center gap-2">
-          <Link
-            href="/docs"
-            className="hidden sm:inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-          >
-            <BookOpen className="h-4 w-4" />
-            Документация
-          </Link>
+          {isMerchant && (
+            <div className="hidden md:flex items-center gap-2 mr-1">
+              <Link
+                href="/merchant/balances"
+                className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-1.5 hover:bg-accent transition-colors"
+                title="Рабочий баланс"
+              >
+                <Wallet className="h-4 w-4 text-primary" />
+                <div className="text-right leading-tight">
+                  <p className="text-[10px] text-muted-foreground">Рабочий баланс</p>
+                  <p className="text-sm font-semibold">
+                    {formatCurrency(dashboard?.balance ?? 0, currency)}
+                  </p>
+                </div>
+              </Link>
+              <Link
+                href="/merchant"
+                className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-1.5 hover:bg-accent transition-colors"
+                title="Страховой депозит"
+              >
+                <ShieldCheck className="h-4 w-4 text-emerald-500" />
+                <div className="text-right leading-tight">
+                  <p className="text-[10px] text-muted-foreground">Страховой депозит</p>
+                  <p className="text-sm font-semibold">
+                    {formatCurrency(dashboard?.profile?.insurance_deposit ?? 0, currency)}
+                  </p>
+                </div>
+              </Link>
+            </div>
+          )}
+          {isMerchant && (
+            <Link
+              href="/docs"
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <BookOpen className="h-4 w-4" />
+              Документация
+            </Link>
+          )}
           <LanguageSwitcher />
+
           <Button variant="ghost" size="icon" onClick={toggleTheme}>
             {resolvedTheme === "dark" ? (
               <Sun className="h-4 w-4" />

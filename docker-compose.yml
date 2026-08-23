@@ -61,6 +61,26 @@ services:
       - backend
     restart: unless-stopped
 
+  # Одноразовый сидер администратора. Не поднимается при обычном `up` (профиль "seed").
+  # Запуск: docker compose run --rm seed
+  # Логин/пароль можно переопределить через ADMIN_EMAIL / ADMIN_PASSWORD.
+  seed:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.seed
+    container_name: seed-paymentsgate
+    env_file:
+      - ./backend/.env.example
+    environment:
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-admin@paymentsgate.io}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-Admin123!}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    profiles:
+      - seed
+    restart: "no"
+
   nginx:
     image: nginx:alpine
     container_name: nginx-paymentsgate

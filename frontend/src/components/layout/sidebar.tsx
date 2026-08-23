@@ -18,6 +18,16 @@ import {
   ChevronLeft,
   ChevronRight,
   AlertTriangle,
+  ArrowUpRight,
+  ArrowDownLeft,
+  BarChart3,
+  Wallet,
+  History,
+  Dices,
+  Smartphone,
+  Settings,
+  Store,
+  Home,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useState } from "react";
@@ -25,6 +35,8 @@ import { useI18n } from "@/hooks/use-i18n";
 import { useAuthStore } from "@/stores/auth-store";
 import type { AuthState } from "@/stores/auth-store";
 
+type NavItem = { label: string; href: string; icon: React.ComponentType<{ className?: string }>; badge?: string };
+type NavGroup = { title?: string; items: NavItem[] };
 
 // Навигация внутреннего персонала площадки (owner/admin/support/analyst).
 const staffNavigation = [
@@ -42,12 +54,52 @@ const staffNavigation = [
   { key: "sandbox", href: "/sandbox", icon: FlaskConical },
 ];
 
-// Навигация кабинета мерчанта/трейдера — видит только свои данные.
-const merchantNavigation = [
-  { key: "dashboard", href: "/merchant", icon: LayoutDashboard },
-  { key: "transactions", href: "/merchant/transactions", icon: ArrowLeftRight },
-  { key: "requisites", href: "/merchant/requisites", icon: CreditCard },
-  { key: "disputes", href: "/disputes", icon: AlertTriangle },
+// Навигация трейдера (P2P): приём/выплаты, аналитика, игры и настройки.
+const traderGroups: NavGroup[] = [
+  {
+    title: "Основное",
+    items: [
+      { label: "Главная", href: "/merchant", icon: Home },
+      { label: "USDT to FIAT", href: "/merchant/payin", icon: ArrowUpRight },
+      { label: "FIAT to USDT", href: "/merchant/payout", icon: ArrowDownLeft },
+      { label: "Аналитика", href: "/merchant/analytics", icon: BarChart3 },
+    ],
+  },
+  {
+    title: "Финансы",
+    items: [
+      { label: "Балансы", href: "/merchant/balances", icon: Wallet },
+      { label: "История", href: "/merchant/transactions", icon: History },
+    ],
+  },
+  {
+    title: "Игры",
+    items: [{ label: "Рулетка", href: "/merchant/roulette", icon: Dices }],
+  },
+  {
+    title: "Помощь",
+    items: [{ label: "Споры", href: "/disputes", icon: AlertTriangle }],
+  },
+  {
+    title: "Настройки",
+    items: [
+      { label: "Устройства", href: "/merchant/devices", icon: Smartphone },
+      { label: "Реквизиты", href: "/merchant/requisites", icon: CreditCard },
+      { label: "Профиль", href: "/merchant/profile", icon: Settings },
+    ],
+  },
+];
+
+// Навигация владельца магазинов.
+const merchantGroups: NavGroup[] = [
+  {
+    items: [
+      { label: "Главная", href: "/merchant", icon: Home },
+      { label: "Магазины", href: "/merchant/stores", icon: Store },
+      { label: "P2P Трейдинг", href: "/merchant/payin", icon: ArrowLeftRight, badge: "LIVE" },
+      { label: "Рефералы", href: "/merchant/referrals", icon: Users },
+    ],
+  },
 ];
 
 export function Sidebar() {
@@ -56,10 +108,19 @@ export function Sidebar() {
   const { t } = useI18n();
   const user = useAuthStore((s: AuthState) => s.user);
 
-
   const isMerchant = user?.role === "MERCHANT";
-  const navigationKeys = isMerchant ? merchantNavigation : staffNavigation;
+  // Трейдер видит P2P-панель, владелец магазина — панель магазинов.
+  const isStoreOwner = user?.merchant_type === "merchant";
+  const groups: NavGroup[] | null = isMerchant
+    ? isStoreOwner
+      ? merchantGroups
+      : traderGroups
+    : null;
 
+  const isItemActive = (href: string) =>
+    href === "/" || href === "/merchant"
+      ? pathname === href
+      : pathname.startsWith(href);
 
   return (
     <motion.aside
@@ -76,33 +137,62 @@ export function Sidebar() {
           <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
             <p className="text-sm font-bold tracking-tight">BrudaPay</p>
             <p className="text-[10px] text-muted-foreground">{t("enterpriseAggregator")}</p>
-
           </motion.div>
         )}
       </div>
 
-      <nav className="flex-1 space-y-1 overflow-y-auto p-3">
-        {navigationKeys.map((item) => {
-          const isActive =
-            item.href === "/"
-              ? pathname === "/"
-              : pathname.startsWith(item.href);
-          return (
-            <Link
-              key={item.href}
-              href={item.href}
-              className={cn(
-                "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors",
-                isActive
-                  ? "bg-primary/10 text-primary"
-                  : "text-sidebar-foreground hover:bg-accent hover:text-accent-foreground"
-              )}
-            >
-              <item.icon className="h-4 w-4 shrink-0" />
-              {!collapsed && <span>{t(item.key)}</span>}
-            </Link>
-          );
-        })}
+      <nav className="flex-1 space-y-4 overflow-y-auto p-3">
+        {groups
+          ? groups.map((group, gi) => (
+              <div key={group.title ?? gi} className="space-y-1">
+                {!collapsed && group.title && (
+                  <p className="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    {group.title}
+                  </p>
+                )}
+                {group.items.map((item) => {
+                  const active = isItemActive(item.href);
+                  return (
+                    <Link
+                      key={item.href}
+                      href={item.href}
+                      className={cn(
+                        "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors",
+                        active
+                          ? "bg-primary/10 text-primary"
+                          : "text-sidebar-foreground hover:bg-accent hover:text-accent-foreground"
+                      )}
+                    >
+                      <item.icon className="h-4 w-4 shrink-0" />
+                      {!collapsed && <span className="flex-1">{item.label}</span>}
+                      {!collapsed && item.badge && (
+                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-500">
+                          {item.badge}
+                        </span>
+                      )}
+                    </Link>
+                  );
+                })}
+              </div>
+            ))
+          : staffNavigation.map((item) => {
+              const active = isItemActive(item.href);
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  className={cn(
+                    "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors",
+                    active
+                      ? "bg-primary/10 text-primary"
+                      : "text-sidebar-foreground hover:bg-accent hover:text-accent-foreground"
+                  )}
+                >
+                  <item.icon className="h-4 w-4 shrink-0" />
+                  {!collapsed && <span>{t(item.key)}</span>}
+                </Link>
+              );
+            })}
       </nav>
 
       <button

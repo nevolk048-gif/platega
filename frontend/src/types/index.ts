@@ -37,6 +37,8 @@ export interface User {
   role: Role;
   status: EntityStatus;
   casino_id?: string;
+  // Для роли MERCHANT: merchant отдаёт трафик, trader принимает трафик.
+  merchant_type?: MerchantType;
   created_at: string;
   updated_at: string;
 }

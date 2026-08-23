@@ -3,11 +3,14 @@ package transactions
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/brudapay/brudapay/internal/balances"
 	"github.com/brudapay/brudapay/internal/routing"
 	"github.com/brudapay/brudapay/internal/webhooks"
 	"github.com/brudapay/brudapay/internal/websocket"
@@ -21,14 +24,18 @@ type Service struct {
 	router          *routing.Engine
 	hub             *websocket.Hub
 	webhookNotifier *webhooks.Notifier
+	merchantBal     *balances.MerchantBalanceService
+	paymentURLBase  string
 }
 
-func NewService(db *database.DB, router *routing.Engine, hub *websocket.Hub) *Service {
+func NewService(db *database.DB, router *routing.Engine, hub *websocket.Hub, paymentURLBase string) *Service {
 	return &Service{
 		db:              db,
 		router:          router,
 		hub:             hub,
 		webhookNotifier: webhooks.NewNotifier(db),
+		merchantBal:     balances.NewMerchantBalanceService(db),
+		paymentURLBase:  strings.TrimRight(paymentURLBase, "/"),
 	}
 }
 
@@ -43,10 +50,14 @@ type CreateDepositRequest struct {
 }
 
 type DepositResponse struct {
-	TransactionID uuid.UUID         `json:"transaction_id"`
-	Status        models.TransactionStatus `json:"status"`
-	Requisite     *RequisiteInfo    `json:"requisite,omitempty"`
-	Provider      *ProviderInfo     `json:"provider,omitempty"`
+	TransactionID uuid.UUID                  `json:"transaction_id"`
+	Status        models.TransactionStatus   `json:"status"`
+	Amount        float64                    `json:"amount"`
+	Currency      string                     `json:"currency"`
+	PaymentURL    string                     `json:"payment_url,omitempty"`
+	ExpiresAt     *time.Time                 `json:"expires_at,omitempty"`
+	Requisite     *RequisiteInfo             `json:"requisite,omitempty"`
+	Provider      *ProviderInfo              `json:"provider,omitempty"`
 }
 
 type RequisiteInfo struct {
@@ -94,7 +105,7 @@ func (s *Service) CreateDeposit(ctx context.Context, casinoID uuid.UUID, req Cre
 		"status":   models.TxStatusNew,
 	})
 
-	routeResult, err := s.router.Route(ctx, routing.RouteRequest{
+	routeReq := routing.RouteRequest{
 		Amount:             req.Amount,
 		Currency:           req.Currency,
 		Country:            req.Country,
@@ -102,11 +113,19 @@ func (s *Service) CreateDeposit(ctx context.Context, casinoID uuid.UUID, req Cre
 		MerchantCustomerID: req.MerchantCustomerID,
 		PaymentMethod:      req.PaymentMethod,
 		CasinoID:           casinoID,
-	})
+	}
+
+	if trader, err := s.router.RouteToTrader(ctx, routeReq); err == nil && trader != nil {
+		return s.finalizeTraderDeposit(ctx, txID, start, req, trader)
+	}
+
+	routeResult, err := s.router.Route(ctx, routeReq)
 
 	resp := &DepositResponse{
 		TransactionID: txID,
 		Status:        models.TxStatusNew,
+		Amount:        req.Amount,
+		Currency:      req.Currency,
 	}
 
 	if err != nil {
@@ -402,6 +421,183 @@ func (s *Service) CreateDeposit(ctx context.Context, casinoID uuid.UUID, req Cre
 	return resp, nil
 }
 
+func (s *Service) paymentURL(id uuid.UUID) string {
+	if s.paymentURLBase == "" {
+		return ""
+	}
+	return s.paymentURLBase + "/pay/" + id.String()
+}
+
+func (s *Service) finalizeTraderDeposit(ctx context.Context, txID uuid.UUID, start time.Time, req CreateDepositRequest, trader *routing.TraderRouteResult) (*DepositResponse, error) {
+	if err := s.router.ReserveRequisiteLimit(ctx, trader.RequisiteID, req.Amount); err != nil {
+		_, _ = s.db.Pool.Exec(ctx, `UPDATE transactions SET status = 'CANCELLED', updated_at = NOW() WHERE id = $1`, txID)
+		return &DepositResponse{TransactionID: txID, Status: models.TxStatusCancelled, Amount: req.Amount, Currency: req.Currency}, nil
+	}
+
+	now := time.Now()
+	expires := now.Add(30 * time.Minute)
+	processingMs := time.Since(start).Milliseconds()
+	_, err := s.db.Pool.Exec(ctx, `
+		UPDATE transactions
+		SET trader_casino_id = $2, requisite_id = $3, status = 'WAITING_PAYMENT',
+		    assigned_at = $4, expires_at = $5, processing_ms = $6, updated_at = NOW()
+		WHERE id = $1
+	`, txID, trader.TraderCasinoID, trader.RequisiteID, now, expires, processingMs)
+	if err != nil {
+		_ = s.router.ReleaseRequisiteLimit(ctx, trader.RequisiteID, req.Amount)
+		return nil, err
+	}
+
+	details, _ := json.Marshal(map[string]interface{}{
+		"trader_casino_id": trader.TraderCasinoID.String(),
+		"requisite_id":     trader.RequisiteID.String(),
+	})
+	_, _ = s.db.Pool.Exec(ctx, `
+		INSERT INTO audit_logs (action, entity_type, entity_id, details)
+		VALUES ('TRADER_ROUTED', 'transaction', $1, $2)
+	`, txID, details)
+
+	s.hub.Broadcast(websocket.EventStatusChange, map[string]interface{}{
+		"transaction_id":   txID,
+		"status":           models.TxStatusWaitingPayment,
+		"trader_casino_id": trader.TraderCasinoID,
+		"requisite_id":     trader.RequisiteID,
+	})
+
+	return &DepositResponse{
+		TransactionID: txID,
+		Status:        models.TxStatusWaitingPayment,
+		Amount:        req.Amount,
+		Currency:      req.Currency,
+		PaymentURL:    s.paymentURL(txID),
+		ExpiresAt:     &expires,
+		Requisite: &RequisiteInfo{
+			BankName:      trader.BankName,
+			HolderName:    trader.HolderName,
+			AccountNumber: trader.AccountNumber,
+		},
+	}, nil
+}
+
+type PublicPayment struct {
+	ID        uuid.UUID                `json:"id"`
+	Amount    float64                  `json:"amount"`
+	Currency  string                   `json:"currency"`
+	Country   string                   `json:"country"`
+	Status    models.TransactionStatus `json:"status"`
+	ExpiresAt *time.Time               `json:"expires_at,omitempty"`
+	PaidAt    *time.Time               `json:"paid_at,omitempty"`
+	Requisite *RequisiteInfo           `json:"requisite,omitempty"`
+}
+
+func (s *Service) GetPublicPayment(ctx context.Context, id uuid.UUID) (*PublicPayment, error) {
+	var p PublicPayment
+	var bank, holder, account *string
+	err := s.db.Pool.QueryRow(ctx, `
+		SELECT t.id, t.amount, t.currency, t.country, t.status, t.expires_at, t.paid_at,
+		       r.bank_name, r.holder_name, r.account_number
+		FROM transactions t
+		LEFT JOIN requisites r ON r.id = t.requisite_id
+		WHERE t.id = $1
+	`, id).Scan(&p.ID, &p.Amount, &p.Currency, &p.Country, &p.Status, &p.ExpiresAt, &p.PaidAt, &bank, &holder, &account)
+	if err != nil {
+		return nil, err
+	}
+	if p.Status == models.TxStatusWaitingPayment || p.Status == models.TxStatusAssigned {
+		if bank != nil {
+			p.Requisite = &RequisiteInfo{BankName: *bank, HolderName: deref(holder), AccountNumber: deref(account)}
+		}
+	}
+	return &p, nil
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+var (
+	ErrNotTraderDeal  = fmt.Errorf("transaction is not assigned to this trader")
+	ErrInvalidTxState = fmt.Errorf("transaction is not awaiting payment")
+)
+
+func (s *Service) ConfirmByTrader(ctx context.Context, traderCasinoID, txID uuid.UUID) error {
+	return s.finishByTrader(ctx, traderCasinoID, txID, models.TxStatusPaid)
+}
+
+func (s *Service) CancelByTrader(ctx context.Context, traderCasinoID, txID uuid.UUID) error {
+	return s.finishByTrader(ctx, traderCasinoID, txID, models.TxStatusCancelled)
+}
+
+func (s *Service) finishByTrader(ctx context.Context, traderCasinoID, txID uuid.UUID, status models.TransactionStatus) error {
+	var current models.TransactionStatus
+	err := s.db.Pool.QueryRow(ctx, `
+		SELECT status
+		FROM transactions
+		WHERE id = $1 AND trader_casino_id = $2
+	`, txID, traderCasinoID).Scan(&current)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotTraderDeal
+		}
+		return err
+	}
+	if current != models.TxStatusWaitingPayment && current != models.TxStatusAssigned && current != models.TxStatusNew {
+		return ErrInvalidTxState
+	}
+
+	if err := s.UpdateStatus(ctx, txID, status); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) settleIfPaid(ctx context.Context, id uuid.UUID) {
+	var casinoID uuid.UUID
+	var traderID *uuid.UUID
+	var amount float64
+	var currency string
+	err := s.db.Pool.QueryRow(ctx, `
+		UPDATE transactions SET settled_at = NOW()
+		WHERE id = $1 AND status = 'PAID' AND settled_at IS NULL
+		RETURNING casino_id, trader_casino_id, amount, currency
+	`, id).Scan(&casinoID, &traderID, &amount, &currency)
+	if err != nil {
+		return
+	}
+
+	ref := "TRANSACTION"
+	merchantFee := round2(amount * 0.02)
+	merchantNet := round2(amount - merchantFee)
+	descPayin := "Payin credited"
+	descFee := "Merchant fee 2%"
+	_, _ = s.merchantBal.AddTransaction(ctx, balances.AddMerchantTransactionRequest{
+		CasinoID: casinoID, Currency: currency, Type: models.BalanceTxDeposit, Amount: merchantNet,
+		Description: &descPayin, ReferenceType: &ref, ReferenceID: &id,
+	})
+	if merchantFee > 0 {
+		_, _ = s.merchantBal.AddTransaction(ctx, balances.AddMerchantTransactionRequest{
+			CasinoID: casinoID, Currency: currency, Type: models.BalanceTxFee, Amount: -merchantFee,
+			Description: &descFee, ReferenceType: &ref, ReferenceID: &id,
+		})
+	}
+	if traderID != nil {
+		traderFee := round2(amount * 0.01)
+		traderNet := round2(amount - traderFee)
+		descTrader := "Payin reward"
+		_, _ = s.merchantBal.AddTransaction(ctx, balances.AddMerchantTransactionRequest{
+			CasinoID: *traderID, Currency: currency, Type: models.BalanceTxDeposit, Amount: traderNet,
+			Description: &descTrader, ReferenceType: &ref, ReferenceID: &id,
+		})
+	}
+}
+
+func round2(v float64) float64 {
+	return float64(int(v*100+0.5)) / 100
+}
+
 func (s *Service) GetByID(ctx context.Context, id uuid.UUID) (*models.Transaction, error) {
 	return s.scanTransaction(ctx, `
 		SELECT t.id, t.external_id, t.casino_id, t.provider_id, t.requisite_id,
@@ -522,6 +718,16 @@ func (s *Service) UpdateStatus(ctx context.Context, id uuid.UUID, status models.
 
 		if merchantCustomerID != nil && *merchantCustomerID != "" && requisiteID != nil {
 			_ = s.router.RecordSuccessfulPayment(ctx, *merchantCustomerID, casinoID, *requisiteID)
+		}
+		s.settleIfPaid(ctx, id)
+	}
+
+	if status == models.TxStatusExpired || status == models.TxStatusCancelled {
+		var reqID *uuid.UUID
+		var amount float64
+		_ = s.db.Pool.QueryRow(ctx, `SELECT requisite_id, amount FROM transactions WHERE id = $1`, id).Scan(&reqID, &amount)
+		if reqID != nil {
+			_ = s.router.ReleaseRequisiteLimit(ctx, *reqID, amount)
 		}
 	}
 

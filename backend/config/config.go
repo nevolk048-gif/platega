@@ -21,9 +21,10 @@ type TelegramConfig struct {
 }
 
 type ServerConfig struct {
-	Port        string
-	Environment string
-	BaseURL     string
+	Port         string
+	Environment  string
+	BaseURL      string
+	FrontendURL  string
 }
 
 type DatabaseConfig struct {
@@ -56,6 +57,7 @@ func Load() *Config {
 			Port:        getEnv("SERVER_PORT", "8080"),
 			Environment: getEnv("ENVIRONMENT", "development"),
 			BaseURL:     getEnv("BASE_URL", "http://localhost:8080"),
+			FrontendURL: getEnv("FRONTEND_URL", "http://localhost:3000"),
 		},
 		Database: DatabaseConfig{
 			URL: getEnv("DATABASE_URL", "postgres://paymentsgate:paymentsgate@localhost:5432/paymentsgate?sslmode=disable"),

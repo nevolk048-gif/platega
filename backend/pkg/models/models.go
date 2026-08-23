@@ -80,9 +80,10 @@ type User struct {
 	Status       EntityStatus `json:"status"`
 	// CasinoID связывает пользователя-мерчанта с его записью в casinos.
 	// Для внутреннего персонала (owner/admin/...) равно nil.
-	CasinoID  *uuid.UUID `json:"casino_id,omitempty"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
+	CasinoID     *uuid.UUID    `json:"casino_id,omitempty"`
+	MerchantType *MerchantType `json:"merchant_type,omitempty"`
+	CreatedAt    time.Time     `json:"created_at"`
+	UpdatedAt    time.Time     `json:"updated_at"`
 }
 
 
@@ -128,6 +129,7 @@ type Provider struct {
 type Requisite struct {
 	ID            uuid.UUID       `json:"id"`
 	ProviderID    uuid.UUID       `json:"provider_id"`
+	CasinoID      *uuid.UUID      `json:"casino_id,omitempty"`
 	BankName      string          `json:"bank_name"`
 	HolderName    string          `json:"holder_name"`
 	AccountNumber string          `json:"account_number"`
@@ -135,6 +137,9 @@ type Requisite struct {
 	Country       string          `json:"country"`
 	DailyLimit    float64         `json:"daily_limit"`
 	UsedLimit     float64         `json:"used_limit"`
+	MinAmount     float64         `json:"min_amount,omitempty"`
+	MaxAmount     float64         `json:"max_amount,omitempty"`
+	IsOnline      bool            `json:"is_online"`
 	Status        RequisiteStatus `json:"status"`
 	IsSandbox     bool            `json:"is_sandbox"`
 	CreatedAt     time.Time       `json:"created_at"`
@@ -147,6 +152,7 @@ type Transaction struct {
 	ProviderTransactionID *string           `json:"provider_transaction_id,omitempty"`
 	CasinoID              uuid.UUID         `json:"casino_id"`
 	ProviderID            *uuid.UUID        `json:"provider_id,omitempty"`
+	TraderCasinoID        *uuid.UUID        `json:"trader_casino_id,omitempty"`
 	RequisiteID           *uuid.UUID        `json:"requisite_id,omitempty"`
 	Amount                float64           `json:"amount"`
 	Currency              string            `json:"currency"`
@@ -159,9 +165,13 @@ type Transaction struct {
 	UpdatedAt             time.Time         `json:"updated_at"`
 	AssignedAt            *time.Time        `json:"assigned_at,omitempty"`
 	PaidAt                *time.Time        `json:"paid_at,omitempty"`
+	ExpiresAt             *time.Time        `json:"expires_at,omitempty"`
+	SettledAt             *time.Time        `json:"settled_at,omitempty"`
 	CasinoName            string            `json:"casino_name,omitempty"`
 	ProviderName          string            `json:"provider_name,omitempty"`
 	RequisiteBank         string            `json:"requisite_bank,omitempty"`
+	RequisiteHolder       string            `json:"requisite_holder,omitempty"`
+	RequisiteAccount      string            `json:"requisite_account,omitempty"`
 }
 
 type RouteRule struct {
